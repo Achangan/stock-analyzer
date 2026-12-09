@@ -81,8 +81,13 @@ def iter_stocks(conn):
 
 
 def stock_rows(code: str, bars: list[tuple], reb: set[str], hold: int,
-               min_amount: float, min_price: float, max_price: float) -> list[tuple]:
-    """单只股票在调仓日的因子快照（含未来 hold 日收益）"""
+               min_amount: float, min_price: float, max_price: float,
+               variant: str = "v2", with_px: bool = False) -> list[tuple]:
+    """单只股票在调仓日的因子快照（含未来 hold 日收益）
+
+    v2 沿用线上动量优先的硬门槛；v3 按回测测得的 IC 方向改为「趋势内回调」入场
+    with_px=True 时在元组末尾追加 (收盘价, MA20, MA60)，供出票时计算买入区间
+    """
     dates = [b[0] for b in bars]
     highs = [b[1] for b in bars]
     closes = [b[3] for b in bars]
@@ -103,8 +108,6 @@ def stock_rows(code: str, bars: list[tuple], reb: set[str], hold: int,
         ma20_prev = sum(closes[i - 24:i - 4]) / 20
         above = c > ma60
         slope = (ma20 / ma20_prev - 1) * 100
-        if not above or slope <= 0:
-            continue
         ret20 = [closes[k] / closes[k - 1] - 1 for k in range(i - 19, i + 1)]
         vol20 = statistics.pstdev(ret20) * math.sqrt(252) * 100
         if vol20 > 60:
@@ -113,33 +116,48 @@ def stock_rows(code: str, bars: list[tuple], reb: set[str], hold: int,
         losses = [max(-x, 0) for x in daily[-14:]]
         ag, al = sum(gains) / 14, sum(losses) / 14
         rsi = 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
-        if not (40 <= rsi <= 78):
-            continue
         mom20 = (c / closes[i - 20] - 1) * 100
         mom5 = (c / closes[i - 5] - 1) * 100
-        if not (0 <= mom20 <= 40):
-            continue
         mom60 = (c / closes[i - 60] - 1) * 100
-        if mom60 > 120:
-            continue
         peak = max(highs[i - 59:i + 1])
         drawdown60 = (peak - c) / peak * 100
-        if drawdown60 > 25:
-            continue
         avg20 = sum(vols[i - 19:i + 1]) / 20
-        amt20 = sum(amounts[i - 19:i + 1]) / 20
-        if amt20 <= 0:
-            amt20 = avg20 * c
+        # 腾讯/部分兜底通道无成交额，按当日 量(股)*收盘价 估算后再求 20 日均值
+        amt20 = sum(amounts[k] if amounts[k] > 0 else vols[k] * closes[k]
+                    for k in range(i - 19, i + 1)) / 20
         if amt20 < min_amount:
             continue
         volratio = (sum(vols[i - 4:i + 1]) / 5) / avg20 if avg20 else 1.0
         max_drop20 = min(ret20) * 100
         win60 = sum(1 for x in daily[-60:] if x > 0) / len(daily[-60:]) * 100
+
+        if variant == "v2":
+            # 动量优先：中期趋势向上 + 强度适中
+            if not above or slope <= 0:
+                continue
+            if not (40 <= rsi <= 78):
+                continue
+            if not (0 <= mom20 <= 40) or mom60 > 120:
+                continue
+            if drawdown60 > 25:
+                continue
+        else:
+            # v3 趋势内回调：长期趋势不破，短期回撤且未超卖
+            if not above:
+                continue
+            if not (-15 <= mom20 <= 8) or mom60 > 100:
+                continue
+            if not (30 <= rsi <= 58):
+                continue
+            if drawdown60 > 30 or volratio > 2.0:
+                continue
+
         fwd = (closes[i + hold] / c - 1) if i + hold < len(closes) else None
-        out.append((d, code, mom5, mom20, mom60,
-                    0.5 * (ma5 > ma20) + 0.5 * (ma20 > ma60), slope,
-                    (c / ma20 - 1) * 100, vol20, rsi, volratio, drawdown60,
-                    amt20, win60, max_drop20, fwd))
+        row = (d, code, mom5, mom20, mom60,
+               0.5 * (ma5 > ma20) + 0.5 * (ma20 > ma60), slope,
+               (c / ma20 - 1) * 100, vol20, rsi, volratio, drawdown60,
+               amt20, win60, max_drop20, fwd)
+        out.append(row + (c, ma20, ma60) if with_px else row)
     return out
 
 
@@ -171,8 +189,11 @@ def spearman(xs: list[float], ys: list[float]) -> float | None:
     return cov / math.sqrt(vx * vy) if vx > 0 and vy > 0 else None
 
 
-def score_rows(raw: list[tuple], regime: str) -> list[dict]:
-    """横截面打分：因子百分位 → 四组子分 → 风险扣分"""
+def score_rows(raw: list[tuple], regime: str, variant: str = "v2") -> list[dict]:
+    """横截面打分：因子百分位 → 子分 → 风险扣分
+
+    v2 按线上动量优先权重；v3 按本样本实测 IC 方向重排（反向用 100-百分位）
+    """
     rows = []
     for t in raw:
         d = {"code": t[1]}
@@ -185,6 +206,30 @@ def score_rows(raw: list[tuple], regime: str) -> list[dict]:
     assign_rank(rows, "amount20", "amount20_p")
     assign_rank(rows, "win60", "win60_p")
     assign_rank(rows, "max_drop20", "max_drop20_p")
+    assign_rank(rows, "volratio", "volratio_p")
+
+    if variant == "v3":
+        # 权重按 |IC| 归一化：mom5 .075 / mom20 .052 / volratio .070 / slope .025 / maxdrop .048
+        for r in rows:
+            rev5 = 100 - r["mom5_p"]
+            rev20 = 100 - r["mom20_p"]
+            low_vol = 100 - r["volratio_p"]
+            low_slope = 100 - r["ma20_slope_p"]
+            safe_drop = r["max_drop20_p"]
+            pen = 0.0
+            if r["vol20"] > 45:
+                pen += min((r["vol20"] - 45) * 0.6, 10)
+            if r["drawdown60"] > 20:
+                pen += min((r["drawdown60"] - 20) * 0.6, 6)
+            if r["mom5"] < -12:
+                pen += min((-r["mom5"] - 12) * 0.8, 8)   # 急跌不接飞刀
+            if r["mom20"] < -12:
+                pen += min((-r["mom20"] - 12) * 0.5, 5)
+            r["score"] = (0.278 * rev5 + 0.193 * rev20 + 0.259 * low_vol
+                          + 0.093 * low_slope + 0.178 * safe_drop - min(pen, 20.0))
+        rows.sort(key=lambda r: -r["score"])
+        return rows
+
     w = REGIME_WEIGHTS[regime]
     total_w = sum(w.values())
     for r in rows:
@@ -224,6 +269,58 @@ def pick_portfolio(rows: list[dict], meta, top: int, max_per_industry: int = 2) 
     return picked
 
 
+def predict(args) -> int:
+    """按最新交易日截面出票，并给出买入区间/止损/目标位"""
+    conn = dbm.get_conn()
+    meta = load_meta(conn)
+    with conn.cursor() as cur:
+        cur.execute("SELECT MAX(trade_date) FROM daily_quote")
+        latest = cur.fetchone()[0].strftime("%Y-%m-%d")
+
+    raw, extra = [], {}
+    for code, bars in iter_stocks(conn):
+        if code[:2] not in ("60", "00", "30", "68"):
+            continue
+        name, industry = meta.get(code, ("", "未分类"))
+        if "ST" in name or "退" in name:
+            continue
+        if bars[-1][0] != latest:  # 当日停牌或无成交
+            continue
+        rows = stock_rows(code, bars, {latest}, 0, args.min_amount,
+                          args.min_price, args.max_price, args.variant, with_px=True)
+        for r in rows:
+            raw.append(r)
+            extra[code] = (r[-3], r[-2], r[-1], name, industry)
+    conn.close()
+
+    if len(raw) < 20:
+        print(f"[warn] {latest} 有效候选仅 {len(raw)} 只，样本不足")
+        return 1
+    rows = score_rows(raw, "均衡", args.variant)
+    picked = pick_portfolio(rows, meta, args.top)
+
+    print("=" * 96)
+    print(f"选股结果 {latest}｜候选 {len(rows)} 只｜策略 {args.variant}｜取前 {len(picked)} 只")
+    print("=" * 96)
+    print(f"{'排名':<4}{'代码':<11}{'名称':<9}{'行业':<10}{'现价':>8}{'20日%':>7}"
+          f"{'RSI':>5}{'量比':>6}{'买入区间':>16}{'止损':>8}{'目标':>8}{'评分':>7}")
+    for i, r in enumerate(picked, 1):
+        close, ma20, ma60, name, industry = extra[r["code"]]
+        low = min(close, ma20) * 0.98
+        high = min(close * 1.015, ma20 * 1.02)
+        if high <= low:
+            high = close * 1.01
+        stop = min(ma60 * 0.99, close * 0.93)
+        target = close + (close - stop) * 2
+        print(f"{i:<4}{r['code']:<11}{name[:8]:<9}{industry[:9]:<10}{close:>8.2f}"
+              f"{r['mom20']:>+7.1f}{r['rsi14']:>5.0f}{r['volratio']:>6.2f}"
+              f"{f'{low:.2f}~{high:.2f}':>16}{stop:>8.2f}{target:>8.2f}{r['score']:>7.1f}")
+    print("\n说明：买入区间取 MA20 下方 2% 至现价上方 1.5%，宜分批；止损为 MA60 下方 1%，"
+          "目标为 2 倍风险距。")
+    print("免责声明：量化筛选结果仅供研究参考，不构成投资建议。")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="多因子选股回测")
     parser.add_argument("--start", default="2023-08-01")
@@ -235,7 +332,13 @@ def main() -> int:
     parser.add_argument("--min-price", type=float, default=2.0)
     parser.add_argument("--max-price", type=float, default=150.0)
     parser.add_argument("--json", default=r"D:\stock-analyzer\logs\backtest_v2.json")
+    parser.add_argument("--variant", choices=["v2", "v3"], default="v2",
+                        help="v2=线上动量优先；v3=按实测 IC 改为趋势内回调")
+    parser.add_argument("--predict", action="store_true", help="用最新交易日截面出票，不做回测")
     args = parser.parse_args()
+
+    if args.predict:
+        return predict(args)
 
     conn = dbm.get_conn()
     meta = load_meta(conn)
@@ -267,7 +370,7 @@ def main() -> int:
             continue  # 与线上一致剔除此类标的（用当前名称，存在一定幸存者偏差）
         checked += 1
         rows = stock_rows(code, bars, reb_set, hold, args.min_amount,
-                          args.min_price, args.max_price)
+                          args.min_price, args.max_price, args.variant)
         if rows:
             kept += 1
             for r in rows:
@@ -294,7 +397,7 @@ def main() -> int:
             detail.append({"date": d, "candidates": len(raw), "skipped": True})
             continue
         regime, ret20 = regime_at(bench_closes, n_bench)
-        rows = score_rows(raw, regime)
+        rows = score_rows(raw, regime, args.variant)
         with_fwd = [r for r in rows if r["fwd"] is not None]
         if len(with_fwd) < 20:
             detail.append({"date": d, "candidates": len(raw), "skipped": True})

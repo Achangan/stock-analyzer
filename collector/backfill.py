@@ -12,7 +12,9 @@
     python backfill.py --workers 6           # 东财并发数
 """
 import argparse
+import json
 import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
@@ -24,6 +26,10 @@ from stock_client import DAILY_COLUMNS, _fetch_one
 EM_URL = ("https://push2his.eastmoney.com/api/qt/stock/kline/get?secid={secid}"
           "&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55,f56,f57"
           "&klt=101&fqt=1&end=20500101&lmt=1200")
+
+# 腾讯前复权日 K：东财被限流时的替代并行通道（无成交额字段）
+TX_URL = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+          "?param={sym},day,{begin},{end},640,")
 
 
 def load_codes(conn) -> list[str]:
@@ -77,6 +83,30 @@ def em_rows(code: str, begin: str) -> list[tuple]:
     return rows
 
 
+def tx_rows(code: str, begin: str) -> list[tuple]:
+    """腾讯前复权日 K → daily_quote 元组；成交量由手换算为股，无成交额"""
+    sym = ("sh" if code.endswith(".SH") else "sz") + code.split(".")[0]
+    # 向前多取 7 天，保证区间首行有前收盘可算涨跌幅
+    buf = (datetime.strptime(begin, "%Y-%m-%d") - timedelta(days=7)).strftime("%Y-%m-%d")
+    end = datetime.now().strftime("%Y-%m-%d")
+    req = urllib.request.Request(TX_URL.format(sym=sym, begin=buf, end=end))
+    data = json.loads(urllib.request.urlopen(req, timeout=20).read().decode("utf-8"))
+    node = (data.get("data") or {}).get(sym) or {}
+    bars = node.get("qfqday") or node.get("day") or []
+    rows, prev = [], None
+    for b in bars:
+        if len(b) < 6:
+            continue
+        date = b[0]
+        o, c, h, l, vol = (float(b[1]), float(b[2]), float(b[3]), float(b[4]), float(b[5]))
+        if prev is not None and date >= begin:
+            change = round(c - prev, 4)
+            pct = round(change / prev * 100, 4) if prev else None
+            rows.append((code, date, o, h, l, c, prev, change, pct, vol * 100, None))
+        prev = c
+    return rows
+
+
 def run_em(todo, conn, workers: int, batch: int) -> tuple[int, int, list]:
     total = ok = 0
     failed: list[tuple[str, str]] = []
@@ -102,10 +132,45 @@ def run_em(todo, conn, workers: int, batch: int) -> tuple[int, int, list]:
     return total, ok, failed
 
 
+def run_tx(todo, conn, workers: int, batch: int, delay: float = 0.05) -> tuple[int, int, list]:
+    """腾讯并行通道，结构与 run_em 一致"""
+    total = ok = 0
+    failed: list[tuple[str, str]] = []
+    started = time.time()
+    for start in range(0, len(todo), batch):
+        chunk = todo[start:start + batch]
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_tx_safe, chunk))
+        rows = []
+        for code, data, err in results:
+            if err:
+                failed.append((code, err))
+            else:
+                rows.extend(data)
+                ok += 1
+        total += dbm.upsert_many(conn, "daily_quote", DAILY_COLUMNS, rows)
+        done = min(start + batch, len(todo))
+        elapsed = time.time() - started
+        speed = done / elapsed if elapsed else 0
+        eta = (len(todo) - done) / speed / 60 if speed else 0
+        print(f"[{done}/{len(todo)}] 入库 {total} 行，失败 {len(failed)} 只，"
+              f"{speed:.1f} 只/秒，剩余约 {eta:.0f} 分钟", flush=True)
+        time.sleep(delay)
+    return total, ok, failed
+
+
 def _em_safe(item):
     code, begin = item
     try:
         return code, em_rows(code, begin), None
+    except Exception as e:
+        return code, [], str(e)
+
+
+def _tx_safe(item):
+    code, begin = item
+    try:
+        return code, tx_rows(code, begin), None
     except Exception as e:
         return code, [], str(e)
 
@@ -157,8 +222,8 @@ def main() -> int:
     parser.add_argument("--limit", type=int, help="最多处理 N 只，用于试跑")
     parser.add_argument("--batch", type=int, default=50, help="每 N 只提交一次事务")
     parser.add_argument("--delay", type=float, default=0.05, help="Baostock 每只请求间隔秒数")
-    parser.add_argument("--source", choices=("em", "baostock"), default="em",
-                        help="主通道：em=东财并行（快），baostock=单通道")
+    parser.add_argument("--source", choices=("em", "tencent", "baostock"), default="em",
+                        help="主通道：em=东财并行，tencent=腾讯并行（东财限流时用），baostock=单通道")
     parser.add_argument("--workers", type=int, default=6, help="东财并发数")
     args = parser.parse_args()
 
@@ -177,11 +242,19 @@ def main() -> int:
     if args.source == "em":
         total, ok, failed = run_em(todo, conn, args.workers, args.batch)
         if failed:
-            print(f"[info] 东财失败 {len(failed)} 只，转 Baostock 兜底")
-            t2, o2, f2 = run_bs(failed, conn, batch=args.batch, delay=args.delay)
+            print(f"[info] 东财失败 {len(failed)} 只，转腾讯通道")
+            t2, o2, f2 = run_tx(failed, conn, args.workers, args.batch)
             total += t2
             ok += o2
             failed = f2
+        if failed:
+            print(f"[info] 腾讯仍失败 {len(failed)} 只，转 Baostock 兜底")
+            t3, o3, f3 = run_bs(failed, conn, batch=args.batch, delay=args.delay)
+            total += t3
+            ok += o3
+            failed = f3
+    elif args.source == "tencent":
+        total, ok, failed = run_tx(todo, conn, args.workers, args.batch)
     else:
         total, ok, failed = run_bs(todo, conn, batch=args.batch, delay=args.delay)
 
